@@ -90,9 +90,8 @@ void vlens_mkdir_p(const char *path) {
 #endif
 }
 
-void vlens_append_log(const char *text, size_t len) {
+static void vlens_write_raw_locked(const char *text, size_t len) {
     if (!text || len == 0u) return;
-    vlens_mtx_lock(&g_vlens.log_mtx);
     if (g_vlens.desc.enable_stderr) {
         fwrite(text, 1, len, stderr);
         fflush(stderr);
@@ -119,6 +118,62 @@ void vlens_append_log(const char *text, size_t len) {
         }
 #endif
     }
+}
+
+void vlens_log_drain(void) {
+    uint32_t r = __atomic_load_n(&g_vlens.log_r, __ATOMIC_RELAXED);
+    uint32_t w = __atomic_load_n(&g_vlens.log_w, __ATOMIC_ACQUIRE);
+    if (r == w) return;
+
+    vlens_mtx_lock(&g_vlens.log_mtx);
+    r = __atomic_load_n(&g_vlens.log_r, __ATOMIC_RELAXED);
+    w = __atomic_load_n(&g_vlens.log_w, __ATOMIC_ACQUIRE);
+    uint32_t avail = w - r;
+    if (avail > VLENS_LOG_RING_SIZE) avail = VLENS_LOG_RING_SIZE;
+    if (avail > 0u) {
+        uint32_t idx   = r & VLENS_LOG_RING_MASK;
+        uint32_t first = VLENS_LOG_RING_SIZE - idx;
+        if (first > avail) first = avail;
+        vlens_write_raw_locked(g_vlens.log_ring + idx, first);
+        if (avail > first) {
+            vlens_write_raw_locked(g_vlens.log_ring, avail - first);
+        }
+        __atomic_store_n(&g_vlens.log_r, r + avail, __ATOMIC_RELEASE);
+    }
+    vlens_mtx_unlock(&g_vlens.log_mtx);
+}
+
+void vlens_append_log(const char *text, size_t len) {
+    if (!text || len == 0u) return;
+    if (!g_vlens.desc.enable_file_log && !g_vlens.desc.enable_stderr) return;
+
+    /* Fast non-blocking RAM ring path when Core-2 helper thread is draining asynchronously */
+    if (__atomic_load_n(&g_vlens.sampler_running, __ATOMIC_ACQUIRE) &&
+        len < VLENS_LOG_RING_SIZE) {
+        while (__atomic_exchange_n(&g_vlens.log_prod_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+        uint32_t w    = __atomic_load_n(&g_vlens.log_w, __ATOMIC_RELAXED);
+        uint32_t r    = __atomic_load_n(&g_vlens.log_r, __ATOMIC_ACQUIRE);
+        uint32_t free_sp = VLENS_LOG_RING_SIZE - (w - r);
+        if (len <= free_sp) {
+            uint32_t idx   = w & VLENS_LOG_RING_MASK;
+            uint32_t first = VLENS_LOG_RING_SIZE - idx;
+            if (first > (uint32_t)len) first = (uint32_t)len;
+            memcpy(g_vlens.log_ring + idx, text, first);
+            if ((uint32_t)len > first) {
+                memcpy(g_vlens.log_ring, text + first, len - first);
+            }
+            __atomic_store_n(&g_vlens.log_w, w + (uint32_t)len, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_vlens.log_prod_lock, 0, __ATOMIC_RELEASE);
+            return;
+        }
+        __atomic_store_n(&g_vlens.log_prod_lock, 0, __ATOMIC_RELEASE);
+        /* Ring temporarily full: drop rather than stalling the render thread on flash I/O */
+        return;
+    }
+
+    /* Synchronous fallback during init/shutdown when helper thread is not running */
+    vlens_mtx_lock(&g_vlens.log_mtx);
+    vlens_write_raw_locked(text, len);
     vlens_mtx_unlock(&g_vlens.log_mtx);
 }
 
@@ -140,6 +195,7 @@ void vlens_desc_defaults(VlensDesc *out_desc) {
     out_desc->low_mem_warn_kib       = 8192u;
     out_desc->enable_file_log        = true;
     out_desc->enable_stderr          = false;
+    out_desc->enable_mallinfo        = false;
 }
 
 VlensResult vlens_init(const VlensDesc *desc) {
@@ -171,6 +227,7 @@ VlensResult vlens_init(const VlensDesc *desc) {
     g_vlens.min_cdram_free_kib   = 0xFFFFFFFFu;
     g_vlens.min_phycont_free_kib = 0xFFFFFFFFu;
     __atomic_store_n(&g_vlens.active_zone_id, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vlens.mallinfo_enabled, d.enable_mallinfo ? 1 : 0, __ATOMIC_RELEASE);
 #if defined(__vita__) && !defined(VITALENS_HOST_ONLY)
     g_vlens.sampler_tid          = -1;
     g_vlens.log_fd               = -1;
@@ -217,6 +274,7 @@ void vlens_shutdown(void) {
     if (g_vlens.pc_total_samples > 0u) {
         vlens_sampler_dump("shutdown");
     }
+    vlens_log_drain();
     vlens_shader_miss_reset();
 
     vlens_mtx_lock(&g_vlens.log_mtx);

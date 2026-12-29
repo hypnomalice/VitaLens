@@ -19,10 +19,13 @@ void vlens_mem_sample(VlensMemSnapshot *out_snap) {
         s.cdram_free_kib   = (uint32_t)(info.size_cdram / 1024);
         s.phycont_free_kib = (uint32_t)(info.size_phycont / 1024);
     }
-    struct mallinfo mi = mallinfo();
-    s.newlib_arena_kib = (uint32_t)((size_t)mi.arena / 1024u);
-    s.newlib_used_kib  = (uint32_t)((size_t)mi.uordblks / 1024u);
-    s.newlib_free_kib  = (uint32_t)((size_t)mi.fordblks / 1024u);
+    /* Opt-in mallinfo() (default OFF during live frame flush to avoid full newlib heap walk on Core 0) */
+    if (__atomic_load_n(&g_vlens.mallinfo_enabled, __ATOMIC_RELAXED) != 0) {
+        struct mallinfo mi = mallinfo();
+        s.newlib_arena_kib = (uint32_t)((size_t)mi.arena / 1024u);
+        s.newlib_used_kib  = (uint32_t)((size_t)mi.uordblks / 1024u);
+        s.newlib_free_kib  = (uint32_t)((size_t)mi.fordblks / 1024u);
+    }
 #else
     /* Host-only deterministic synthetic values for unit tests */
     s.user_free_kib    = 131072u;
@@ -88,4 +91,8 @@ void vlens_mem_register_pool(const char *name, uint32_t total_kib, uint32_t used
         p->peak_kib  = used_kib;
     }
     vlens_mtx_unlock(&g_vlens.mtx);
+}
+
+void vlens_mem_set_mallinfo_enabled(bool enable) {
+    __atomic_store_n(&g_vlens.mallinfo_enabled, enable ? 1 : 0, __ATOMIC_RELEASE);
 }

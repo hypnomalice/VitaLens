@@ -24,7 +24,9 @@ typedef SceKernelLwMutexWork VlensMtx;
 #include <stdio.h>
 #include <vitalens/vitalens.h>
 
-#define VLENS_WIN_HIST_CAP 256u
+#define VLENS_WIN_HIST_CAP  256u
+#define VLENS_LOG_RING_SIZE 16384u
+#define VLENS_LOG_RING_MASK (VLENS_LOG_RING_SIZE - 1u)
 
 typedef struct VlensCustomPool {
     char     name[32];
@@ -59,6 +61,12 @@ typedef struct VlensState {
 #else
     FILE             *log_fp;
 #endif
+    /* Lock-free ring buffer for non-blocking log writes drained by Core-2 helper thread */
+    char              log_ring[VLENS_LOG_RING_SIZE];
+    volatile uint32_t log_w;
+    volatile uint32_t log_r;
+    volatile int      log_prod_lock;
+    volatile int      mallinfo_enabled;
 
     /* Frame / phase accumulators for current window */
     volatile uint64_t total_frames;
@@ -141,6 +149,7 @@ void vlens_mtx_unlock(VlensMtx *m);
 void vlens_sleep_us(uint32_t us);
 void vlens_mkdir_p(const char *path);
 void vlens_append_log(const char *text, size_t len);
+void vlens_log_drain(void);
 void vlens_watchdog_start_if_needed(void);
 void vlens_watchdog_stop_all(void);
 void vlens_shader_miss_reset(void);

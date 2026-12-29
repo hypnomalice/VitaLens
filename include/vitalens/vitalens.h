@@ -40,6 +40,7 @@ typedef struct VlensDesc {
     uint32_t    low_mem_warn_kib;    /* Warn when USER_RW or CDRAM free drops below KiB (default 8192) */
     bool        enable_file_log;     /* Write structured text log to <log_dir>/vitalens.log */
     bool        enable_stderr;       /* Echo window summaries to stderr */
+    bool        enable_mallinfo;     /* Opt-in newlib heap walk via mallinfo() (default: false) */
 } VlensDesc;
 
 typedef struct VlensMemSnapshot {
@@ -115,6 +116,7 @@ void    vlens_zone_end(void);
 /* Memory pool telemetry */
 void vlens_mem_sample(VlensMemSnapshot *out_snap);
 void vlens_mem_register_pool(const char *name, uint32_t total_kib, uint32_t used_kib);
+void vlens_mem_set_mallinfo_enabled(bool enable);
 
 /* Window reporting & flush */
 void        vlens_get_last_report(VlensWindowReport *out_report);

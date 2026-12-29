@@ -84,9 +84,13 @@ static void sampler_thread_body(void) {
             }
         }
 
+        /* 3. Drain lock-free log ring off the render thread */
+        vlens_log_drain();
+
         uint32_t sleep_us = sample_period ? sample_period : 10000u;
         vlens_sleep_us(sleep_us);
     }
+    vlens_log_drain();
 }
 
 #if defined(__vita__) && !defined(VITALENS_HOST_ONLY)
@@ -127,7 +131,9 @@ static VlensResult ensure_helper_thread(void) {
 }
 
 void vlens_watchdog_start_if_needed(void) {
-    if (g_vlens.desc.watchdog_timeout_ms > 0u) {
+    if (g_vlens.desc.watchdog_timeout_ms > 0u ||
+        g_vlens.desc.enable_file_log ||
+        g_vlens.desc.enable_stderr) {
         ensure_helper_thread();
     }
 }
@@ -166,7 +172,9 @@ void vlens_sampler_stop(void) {
     g_vlens.guest_pc_fn       = NULL;
     g_vlens.guest_pc_user     = NULL;
     vlens_mtx_unlock(&g_vlens.cb_mtx);
-    if (g_vlens.desc.watchdog_timeout_ms == 0u) {
+    if (g_vlens.desc.watchdog_timeout_ms == 0u &&
+        !g_vlens.desc.enable_file_log &&
+        !g_vlens.desc.enable_stderr) {
         vlens_watchdog_stop_all();
     }
 }
