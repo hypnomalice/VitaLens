@@ -1,0 +1,13 @@
+build/
+build-*/
+*.o
+*.obj
+*.a
+*.elf
+*.velf
+*.self
+*.suprx
+*.vpk
+__pycache__/
+*.pyc
+vitalens_out/

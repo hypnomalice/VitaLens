@@ -1,0 +1,6 @@
+@PACKAGE_INIT@
+include("${CMAKE_CURRENT_LIST_DIR}/VitaLensTargets.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/VitaHardening.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/VitaLensPGO.cmake")
+set(VITALENS_HOST_CLI "${CMAKE_CURRENT_LIST_DIR}/vitalens_host.py")
+check_required_components(VitaLens)
