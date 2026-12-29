@@ -33,8 +33,8 @@ typedef enum VlensResult {
 typedef uint32_t (*VlensGuestPcFn)(void *user);
 
 typedef struct VlensDesc {
-    const char *app_name;            /* e.g. "billyhatcher" (default: "app") */
-    const char *log_dir;             /* e.g. "ux0:data/VitaLens/billy" (auto-created) */
+    const char *app_name;            /* e.g. "mygame" (default: "app") */
+    const char *log_dir;             /* e.g. "ux0:data/VitaLens/mygame" (auto-created) */
     uint32_t    report_interval_frames; /* Auto-flush window report every N frames (0 = manual, default 120) */
     uint32_t    watchdog_timeout_ms; /* 0 = disabled; >0 dumps hang state if no frame_end for N ms */
     uint32_t    low_mem_warn_kib;    /* Warn when USER_RW or CDRAM free drops below KiB (default 8192) */

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "vlens_internal.h"
+#if defined(__linux__) || defined(__vita__)
 #include <malloc.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -28,7 +30,11 @@ void vlens_mem_sample(VlensMemSnapshot *out_snap) {
     s.phycont_free_kib = 16384u;
 #endif
 
-    if (g_vlens.initialized) {
+    bool emit_warn = false;
+    uint64_t warn_frame = 0ull;
+
+    if (vlens_is_initialized()) {
+        vlens_mtx_lock(&g_vlens.mtx);
         if (s.user_free_kib    < g_vlens.min_user_free_kib)    g_vlens.min_user_free_kib    = s.user_free_kib;
         if (s.cdram_free_kib   < g_vlens.min_cdram_free_kib)   g_vlens.min_cdram_free_kib   = s.cdram_free_kib;
         if (s.phycont_free_kib < g_vlens.min_phycont_free_kib) g_vlens.min_phycont_free_kib = s.phycont_free_kib;
@@ -36,12 +42,8 @@ void vlens_mem_sample(VlensMemSnapshot *out_snap) {
         uint32_t thresh = g_vlens.desc.low_mem_warn_kib;
         if (thresh > 0u && (s.user_free_kib < thresh || s.cdram_free_kib < thresh)) {
             g_vlens.low_mem_warnings++;
-            char msg[192];
-            int n = snprintf(msg, sizeof(msg),
-                "VLENS_WARN kind=low_mem frame=%llu user_free_kib=%u cdram_free_kib=%u phy_free_kib=%u\n",
-                (unsigned long long)g_vlens.total_frames,
-                s.user_free_kib, s.cdram_free_kib, s.phycont_free_kib);
-            if (n > 0) vlens_append_log(msg, (size_t)n);
+            emit_warn  = true;
+            warn_frame = __atomic_load_n(&g_vlens.total_frames, __ATOMIC_ACQUIRE);
         }
 
         s.min_user_free_kib    = g_vlens.min_user_free_kib;
@@ -49,13 +51,23 @@ void vlens_mem_sample(VlensMemSnapshot *out_snap) {
         s.min_phycont_free_kib = g_vlens.min_phycont_free_kib;
         s.low_mem_warnings     = g_vlens.low_mem_warnings;
         g_vlens.last_mem       = s;
+        vlens_mtx_unlock(&g_vlens.mtx);
+
+        if (emit_warn) {
+            char msg[192];
+            size_t n = vlens_append_fmt(msg, sizeof(msg), 0u,
+                "VLENS_WARN kind=low_mem frame=%llu user_free_kib=%u cdram_free_kib=%u phy_free_kib=%u\n",
+                (unsigned long long)warn_frame,
+                s.user_free_kib, s.cdram_free_kib, s.phycont_free_kib);
+            if (n > 0u) vlens_append_log(msg, n);
+        }
     }
 
     if (out_snap) *out_snap = s;
 }
 
 void vlens_mem_register_pool(const char *name, uint32_t total_kib, uint32_t used_kib) {
-    if (!g_vlens.initialized || !name || !name[0]) return;
+    if (!vlens_is_initialized() || !name || !name[0]) return;
     vlens_mtx_lock(&g_vlens.mtx);
     for (uint32_t i = 0; i < g_vlens.custom_pool_count; ++i) {
         VlensCustomPool *p = &g_vlens.custom_pools[i];

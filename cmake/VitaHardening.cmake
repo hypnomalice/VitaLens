@@ -40,8 +40,8 @@ function(vitalens_harden_target TARGET_NAME)
         set(VL_MAX_PT_LOAD_MIB 46)
     endif()
 
-    # 1. Enforce Cortex-A9 + NEON codegen unless already opted out
-    if(VL_ENFORCE_CORTEX_A9)
+    # 1. Enforce Cortex-A9 + NEON codegen on Vita builds unless already opted out
+    if(VL_ENFORCE_CORTEX_A9 AND VITA)
         target_compile_options(${TARGET_NAME} PRIVATE
             $<$<COMPILE_LANGUAGE:C,CXX>:-mcpu=cortex-a9>
             $<$<COMPILE_LANGUAGE:C,CXX>:-mfpu=neon>
@@ -57,8 +57,8 @@ function(vitalens_harden_target TARGET_NAME)
         endif()
     endif()
 
-    # 3. Post-link PT_LOAD 48 MiB loader limit & alignment check
-    if(VL_CHECK_ELF_LIMITS)
+    # 3. Post-link PT_LOAD 48 MiB loader limit & alignment check (Vita 32-bit ELF)
+    if(VL_CHECK_ELF_LIMITS AND VITA)
         set(_host_cli "")
         if(EXISTS "${_VITALENS_CMAKE_DIR}/../tools/vitalens_host.py")
             set(_host_cli "${_VITALENS_CMAKE_DIR}/../tools/vitalens_host.py")

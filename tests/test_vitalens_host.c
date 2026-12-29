@@ -18,11 +18,25 @@ static uint32_t fake_guest_pc_cb(void *user) {
     return g_fake_guest_pc;
 }
 
+static void make_temp_dir(char *buf, size_t cap, const char *name) {
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !dir[0]) dir = getenv("TEMP");
+    if (!dir || !dir[0]) dir = getenv("TMP");
+    if (dir && dir[0]) {
+        snprintf(buf, cap, "%s/%s", dir, name);
+    } else {
+        snprintf(buf, cap, "./%s", name);
+    }
+}
+
 int main(void) {
+    char log_dir[256];
+    make_temp_dir(log_dir, sizeof(log_dir), "vitalens_unit_test");
+
     VlensDesc d;
     vlens_desc_defaults(&d);
     d.app_name               = "unit_test";
-    d.log_dir                = "/tmp/vitalens_unit_test";
+    d.log_dir                = log_dir;
     d.report_interval_frames = 10u;
     d.watchdog_timeout_ms    = 0u;
     d.enable_file_log        = true;
@@ -31,16 +45,18 @@ int main(void) {
     CHECK(vlens_init(&d) == VLENS_OK);
     CHECK(vlens_is_initialized());
 
-    int32_t z_cpu = vlens_zone_register("lifted_ppc");
+    int32_t z_cpu = vlens_zone_register("lifted_cpu");
     int32_t z_gx  = vlens_zone_register("gx_pack");
     CHECK(z_cpu >= 0 && z_gx >= 0 && z_cpu != z_gx);
 
     vlens_mem_register_pool("cdram_tex", 49152u, 12288u);
-    CHECK(vlens_sampler_start(500u, fake_guest_pc_cb, NULL) == VLENS_OK);
+    CHECK(vlens_sampler_start(50u, fake_guest_pc_cb, NULL) == VLENS_OK); /* tests <100us clamp */
 
     for (int f = 0; f < 10; ++f) {
         vlens_frame_begin();
         vlens_zone_begin_id(z_cpu);
+        /* Unmatched end for inactive zone must not pop z_cpu */
+        vlens_zone_end_id(z_gx);
         for (volatile int k = 0; k < 50000; ++k) {}
         vlens_zone_end_id(z_cpu);
 
@@ -65,6 +81,7 @@ int main(void) {
     CHECK(rep.vblank_avg_us == 400u);
     CHECK(rep.zone_count == 2u);
     CHECK(rep.zones[0].calls == 10u);
+    CHECK(rep.zones[1].calls == 10u);
 
     /* Wait briefly for sampler ticks */
     uint64_t t0 = vlens_now_us();
@@ -88,6 +105,12 @@ int main(void) {
 
     vlens_shutdown();
     CHECK(!vlens_is_initialized());
+
+    /* Verify re-init resets seen shader hashes cleanly */
+    CHECK(vlens_init(&d) == VLENS_OK);
+    CHECK(vlens_shader_miss_record(0x1122334455667788ull, "fp.cg", cg, strlen(cg), "reinit") == VLENS_OK);
+    vlens_shutdown();
+
     printf("test_vitalens_host: ALL PASSED (samples=%u, draws_avg=%u)\n", total, rep.draws_avg);
     return 0;
 }

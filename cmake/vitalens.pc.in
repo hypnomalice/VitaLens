@@ -6,5 +6,5 @@ includedir=${prefix}/include
 Name: VitaLens
 Description: Clean-room PS Vita profiler, split-pool memory monitor, PC sampler, and turnkey PGO runtime
 Version: @PROJECT_VERSION@
-Libs: -L${libdir} -lVitaLens -lSceSysmem_stub -lSceKernelThreadMgr_stub -lSceIofilemgr_stub -lm
+Libs: -L${libdir} -lVitaLens @VITALENS_PC_LIBS@
 Cflags: -I${includedir}

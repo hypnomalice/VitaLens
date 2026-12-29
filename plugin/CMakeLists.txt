@@ -19,6 +19,7 @@ target_link_options(vitalens_plugin PRIVATE
 target_link_libraries(vitalens_plugin PRIVATE
     taihen_stub
     SceLibKernel_stub
+    SceKernelThreadMgr_stub
     SceIofilemgr_stub
     SceAppMgr_stub
     SceDisplay_stub

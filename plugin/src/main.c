@@ -16,6 +16,8 @@
 #include <psp2/kernel/modulemgr.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/threadmgr/lw_mutex.h>
+#include <psp2/kernel/threadmgr/thread.h>
 #include <taihen.h>
 #include <stdint.h>
 
@@ -26,8 +28,8 @@
 enum {
     HK_RT_MEMSIZE = 0,
     HK_CREATE_RT,
+    HK_DESTROY_RT,
     HK_COLOR_SURF,
-    HK_DEPTH_SURF,
     HK_CREATE_FP,
     HK_BEGIN_SCENE,
     HK_END_SCENE,
@@ -59,13 +61,16 @@ typedef struct {
     uint32_t draws, indices, cpu_us;
 } PassRec;
 
-static PluginCfg      g_cfg;
-static char           g_titleid[16];
-static char           g_log_path[128];
-static SceUID         g_hk_uid[VLENS_MAX_HOOKS];
-static tai_hook_ref_t g_hk_ref[VLENS_MAX_HOOKS];
-static RtRec          g_rts[VLENS_MAX_RTS];
-static int            g_rt_count = 0;
+static PluginCfg            g_cfg;
+static char                 g_titleid[16];
+static char                 g_log_path[128];
+static SceUID               g_hk_uid[VLENS_MAX_HOOKS];
+static tai_hook_ref_t       g_hk_ref[VLENS_MAX_HOOKS];
+static SceKernelLwMutexWork g_mtx;
+static int                  g_mtx_ready = 0;
+
+static RtRec    g_rts[VLENS_MAX_RTS];
+static int      g_rt_count = 0;
 
 static PassRec  g_passes[VLENS_MAX_PASS];
 static int      g_pass_count = 0;
@@ -74,6 +79,7 @@ static uint64_t g_pass_t0 = 0;
 
 static uint64_t g_win_t0 = 0;
 static uint64_t g_last_present = 0;
+static uint64_t g_last_vblank_us = 0;
 static uint32_t g_total_frames = 0;
 static uint32_t g_win_frames = 0;
 static uint64_t g_ft_sum = 0;
@@ -86,6 +92,28 @@ static uint32_t g_fload_killed = 0;
 static uint32_t g_msaa_stripped = 0;
 
 static char g_buf[8192];
+
+static inline void lock_state(void) {
+    if (g_mtx_ready) sceKernelLockLwMutex(&g_mtx, 1, NULL);
+}
+
+static inline void unlock_state(void) {
+    if (g_mtx_ready) sceKernelUnlockLwMutex(&g_mtx, 1);
+}
+
+static int clamp_append(int pos, int cap, int n) {
+    if (cap <= 0) return 0;
+    if (pos >= cap - 1) return cap - 1;
+    if (n <= 0) return pos;
+    int rem = (cap - 1) - pos;
+    return pos + ((n < rem) ? n : rem);
+}
+
+#define APPEND_FMT(buf, pos, ...) \
+    ((pos) = clamp_append((pos), (int)sizeof(buf), \
+        ((pos) < (int)sizeof(buf) - 1) \
+            ? sceClibSnprintf((buf) + (pos), (size_t)((int)sizeof(buf) - (pos)), __VA_ARGS__) \
+            : 0))
 
 static void log_raw(const char *s, int len, int trunc) {
     if (!g_cfg.enable_log || len <= 0) return;
@@ -130,7 +158,7 @@ static void load_ini_file(const char *path) {
         if (*p) *p++ = '\0';
         while (*line == ' ' || *line == '\t') line++;
         if (*line == '\0' || *line == '#' || *line == ';') continue;
-        if (starts_with(line, "enable_log"))      g_cfg.enable_log      = parse_int_val(line + 10);
+        if (starts_with(line, "enable_log"))           g_cfg.enable_log      = parse_int_val(line + 10);
         else if (starts_with(line, "report_frames"))   g_cfg.report_frames   = parse_int_val(line + 13);
         else if (starts_with(line, "disable_msaa"))    g_cfg.disable_msaa    = parse_int_val(line + 12);
         else if (starts_with(line, "kill_force_load")) g_cfg.kill_force_load = parse_int_val(line + 15);
@@ -138,14 +166,14 @@ static void load_ini_file(const char *path) {
     }
 }
 
-static const RtRec *find_rt(const SceGxmRenderTarget *rt) {
+static RtRec *find_rt_locked(const SceGxmRenderTarget *rt) {
     for (int i = 0; i < g_rt_count; ++i) {
         if (g_rts[i].rt == rt) return &g_rts[i];
     }
     return NULL;
 }
 
-static void flush_window(uint64_t now) {
+static void flush_window_locked(uint64_t now) {
     uint64_t el = (g_win_t0 > 0 && now > g_win_t0) ? (now - g_win_t0) : 1;
     uint32_t wf = g_win_frames ? g_win_frames : 1;
     uint32_t fps_x10 = (uint32_t)(((uint64_t)g_win_frames * 10000000ULL) / el);
@@ -156,7 +184,7 @@ static void flush_window(uint64_t now) {
     sceKernelGetFreeMemorySize(&mi);
 
     int pos = 0;
-    pos += sceClibSnprintf(g_buf + pos, sizeof(g_buf) - pos,
+    APPEND_FMT(g_buf, pos,
         "VLENS_SUPRX_WIN title=%s frame=%u win=%u fps=%u.%u avg_us=%u min_us=%u max_us=%u "
         "scene_cpu_us=%u gxm_finish_us=%u vblank_us=%u passes=%d "
         "user_free_kib=%u cdram_free_kib=%u phy_free_kib=%u "
@@ -170,7 +198,7 @@ static void flush_window(uint64_t now) {
 
     for (int i = 0; i < g_pass_count && pos < (int)sizeof(g_buf) - 220; ++i) {
         const PassRec *pr = &g_passes[i];
-        pos += sceClibSnprintf(g_buf + pos, sizeof(g_buf) - pos,
+        APPEND_FMT(g_buf, pos,
             "VLENS_SUPRX_PASS idx=%d rt=%ux%u msaa=%u col=%u(%ux%u,0x%x) dep=%u(0x%x,ld=%u,st=%u) draws=%u indices=%u cpu_us=%u\n",
             i, pr->rt_w, pr->rt_h, pr->rt_msaa,
             pr->has_col, pr->col_w, pr->col_h, pr->col_fmt,
@@ -179,7 +207,7 @@ static void flush_window(uint64_t now) {
     }
     log_raw(g_buf, pos, 0);
 
-    g_win_t0        = now;
+    g_win_t0        = sceKernelGetProcessTimeWide();
     g_win_frames    = 0;
     g_ft_sum        = 0;
     g_ft_min        = 0xFFFFFFFFu;
@@ -193,36 +221,60 @@ static void flush_window(uint64_t now) {
  * SceGxm & SceDisplay Hooks
  * ========================================================================= */
 
-static int hk_rt_memsize(const SceGxmRenderTargetParams *params, uint32_t *host, uint32_t *drv) {
+/* Real SceGxm ABI: 2 arguments (params, driverMemSize) */
+static int hk_rt_memsize(const SceGxmRenderTargetParams *params, unsigned int *driverMemSize) {
     if (g_cfg.disable_msaa && params && params->multisampleMode != SCE_GXM_MULTISAMPLE_NONE) {
         SceGxmRenderTargetParams mod = *params;
         mod.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
-        return TAI_CONTINUE(int, g_hk_ref[HK_RT_MEMSIZE], &mod, host, drv);
+        return TAI_CONTINUE(int, g_hk_ref[HK_RT_MEMSIZE], &mod, driverMemSize);
     }
-    return TAI_CONTINUE(int, g_hk_ref[HK_RT_MEMSIZE], params, host, drv);
+    return TAI_CONTINUE(int, g_hk_ref[HK_RT_MEMSIZE], params, driverMemSize);
 }
 
 static int hk_create_rt(const SceGxmRenderTargetParams *params, SceGxmRenderTarget **rt) {
     SceGxmRenderTargetParams mod;
     const SceGxmRenderTargetParams *use = params;
     uint16_t orig_msaa = params ? (uint16_t)params->multisampleMode : 0;
+    int stripped = 0;
     if (g_cfg.disable_msaa && params && params->multisampleMode != SCE_GXM_MULTISAMPLE_NONE) {
         mod = *params;
         mod.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
         use = &mod;
-        g_msaa_stripped++;
+        stripped = 1;
     }
     int r = TAI_CONTINUE(int, g_hk_ref[HK_CREATE_RT], use, rt);
-    if (r >= 0 && rt && *rt && use && g_rt_count < VLENS_MAX_RTS) {
-        RtRec *e = &g_rts[g_rt_count++];
-        e->rt        = *rt;
-        e->w         = use->width;
-        e->h         = use->height;
-        e->scenes    = use->scenesPerFrame;
-        e->orig_msaa = orig_msaa;
-        e->eff_msaa  = (uint16_t)use->multisampleMode;
+    if (r >= 0 && rt && *rt && use) {
+        lock_state();
+        if (stripped) g_msaa_stripped++;
+        RtRec *e = find_rt_locked(*rt);
+        if (!e && g_rt_count < VLENS_MAX_RTS) {
+            e = &g_rts[g_rt_count++];
+        }
+        if (e) {
+            e->rt        = *rt;
+            e->w         = use->width;
+            e->h         = use->height;
+            e->scenes    = use->scenesPerFrame;
+            e->orig_msaa = orig_msaa;
+            e->eff_msaa  = (uint16_t)use->multisampleMode;
+        }
+        unlock_state();
     }
     return r;
+}
+
+static int hk_destroy_rt(SceGxmRenderTarget *rt) {
+    if (rt) {
+        lock_state();
+        for (int i = 0; i < g_rt_count; ++i) {
+            if (g_rts[i].rt == rt) {
+                g_rts[i] = g_rts[--g_rt_count];
+                break;
+            }
+        }
+        unlock_state();
+    }
+    return TAI_CONTINUE(int, g_hk_ref[HK_DESTROY_RT], rt);
 }
 
 static int hk_color_surf(SceGxmColorSurface *surf, SceGxmColorFormat fmt, SceGxmColorSurfaceType type,
@@ -232,11 +284,6 @@ static int hk_color_surf(SceGxmColorSurface *surf, SceGxmColorFormat fmt, SceGxm
         scale = SCE_GXM_COLOR_SURFACE_SCALE_NONE;
     }
     return TAI_CONTINUE(int, g_hk_ref[HK_COLOR_SURF], surf, fmt, type, scale, out_sz, w, h, stride, data);
-}
-
-static int hk_depth_surf(SceGxmDepthStencilSurface *surf, SceGxmDepthStencilFormat fmt,
-                         SceGxmDepthStencilSurfaceType type, uint32_t stride, void *ddata, void *sdata) {
-    return TAI_CONTINUE(int, g_hk_ref[HK_DEPTH_SURF], surf, fmt, type, stride, ddata, sdata);
 }
 
 static int hk_create_fp(SceGxmShaderPatcher *patcher, SceGxmShaderPatcherId id,
@@ -255,6 +302,7 @@ static int hk_begin_scene(SceGxmContext *ctx, uint32_t flags, const SceGxmRender
     SceGxmDepthStencilSurface dep_mod;
     const SceGxmDepthStencilSurface *use_dep = dep;
     uint8_t dload = 0, dstore = 0;
+    int killed = 0;
 
     if (dep) {
         dload  = (uint8_t)(sceGxmDepthStencilSurfaceGetForceLoadMode(dep) ==
@@ -266,15 +314,17 @@ static int hk_begin_scene(SceGxmContext *ctx, uint32_t flags, const SceGxmRender
             sceGxmDepthStencilSurfaceSetForceLoadMode(&dep_mod, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
             use_dep = &dep_mod;
             dload   = 0;
-            g_fload_killed++;
+            killed  = 1;
         }
     }
 
+    lock_state();
+    if (killed) g_fload_killed++;
     if (g_pass_count < VLENS_MAX_PASS) {
         g_active_pass = g_pass_count++;
         PassRec *pr = &g_passes[g_active_pass];
         sceClibMemset(pr, 0, sizeof(*pr));
-        const RtRec *rr = find_rt(rt);
+        const RtRec *rr = find_rt_locked(rt);
         if (rr) { pr->rt_w = rr->w; pr->rt_h = rr->h; pr->rt_msaa = rr->eff_msaa; }
         if (col && sceGxmColorSurfaceGetData(col) != NULL) {
             unsigned int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -293,76 +343,110 @@ static int hk_begin_scene(SceGxmContext *ctx, uint32_t flags, const SceGxmRender
     } else {
         g_active_pass = -1;
     }
-
     g_pass_t0 = sceKernelGetProcessTimeWide();
+    unlock_state();
+
     return TAI_CONTINUE(int, g_hk_ref[HK_BEGIN_SCENE], ctx, flags, rt, vr, vsync, fsync, col, use_dep);
 }
 
 static int hk_end_scene(SceGxmContext *ctx, const SceGxmNotification *vn, const SceGxmNotification *fn) {
     int r = TAI_CONTINUE(int, g_hk_ref[HK_END_SCENE], ctx, vn, fn);
-    uint64_t dt = sceKernelGetProcessTimeWide() - g_pass_t0;
+    uint64_t now = sceKernelGetProcessTimeWide();
+    lock_state();
+    uint64_t dt = (now >= g_pass_t0) ? (now - g_pass_t0) : 0;
     g_scene_cpu_sum += dt;
     if (g_active_pass >= 0) {
         g_passes[g_active_pass].cpu_us = (uint32_t)dt;
         g_active_pass = -1;
     }
+    unlock_state();
     return r;
 }
 
 static int hk_draw(SceGxmContext *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat fmt,
                    const void *idx, uint32_t count) {
+    lock_state();
     if (g_active_pass >= 0) {
         g_passes[g_active_pass].draws++;
         g_passes[g_active_pass].indices += count;
     }
+    unlock_state();
     return TAI_CONTINUE(int, g_hk_ref[HK_DRAW], ctx, prim, fmt, idx, count);
 }
 
+/* In SceGxmDrawInstanced, indexCount is ALREADY total indices across instances (indexWrap is modulo) */
 static int hk_draw_inst(SceGxmContext *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat fmt,
-                        const void *idx, uint32_t count, uint32_t inst) {
+                        const void *idx, uint32_t indexCount, uint32_t indexWrap) {
+    lock_state();
     if (g_active_pass >= 0) {
         g_passes[g_active_pass].draws++;
-        g_passes[g_active_pass].indices += count * inst;
+        g_passes[g_active_pass].indices += indexCount;
     }
-    return TAI_CONTINUE(int, g_hk_ref[HK_DRAW_INST], ctx, prim, fmt, idx, count, inst);
+    unlock_state();
+    return TAI_CONTINUE(int, g_hk_ref[HK_DRAW_INST], ctx, prim, fmt, idx, indexCount, indexWrap);
 }
 
 static int hk_finish(SceGxmContext *ctx) {
     uint64_t t0 = sceKernelGetProcessTimeWide();
     int r = TAI_CONTINUE(int, g_hk_ref[HK_FINISH], ctx);
-    g_finish_sum += (sceKernelGetProcessTimeWide() - t0);
+    uint64_t dt = sceKernelGetProcessTimeWide() - t0;
+    lock_state();
+    g_finish_sum += dt;
+    unlock_state();
     return r;
 }
 
 static int hk_disp_q(SceGxmSyncObject *old_s, SceGxmSyncObject *new_s, const void *cb_data) {
     int r = TAI_CONTINUE(int, g_hk_ref[HK_DISP_Q], old_s, new_s, cb_data);
     uint64_t now = sceKernelGetProcessTimeWide();
-    if (g_last_present > 0 && now >= g_last_present) {
-        uint32_t ft = (uint32_t)(now - g_last_present);
+
+    lock_state();
+    g_total_frames++;
+    if (g_last_present == 0) {
+        /* Anchor window start at first present so window-1 avg_us and fps have exact N intervals */
+        g_last_present = now;
+        g_win_t0       = now;
+    } else {
+        uint32_t ft = (now >= g_last_present) ? (uint32_t)(now - g_last_present) : 0u;
         g_ft_sum += ft;
         if (ft < g_ft_min) g_ft_min = ft;
         if (ft > g_ft_max) g_ft_max = ft;
-    }
-    g_last_present = now;
-    if (g_win_t0 == 0) g_win_t0 = now;
-    g_total_frames++;
-    g_win_frames++;
+        g_last_present = now;
+        g_win_frames++;
 
-    int interval = g_cfg.report_frames > 0 ? g_cfg.report_frames : 120;
-    if ((int)g_win_frames >= interval) {
-        flush_window(now);
+        int interval = g_cfg.report_frames > 0 ? g_cfg.report_frames : 120;
+        if ((int)g_win_frames >= interval) {
+            flush_window_locked(now);
+        }
     }
     g_pass_count = 0;
+    unlock_state();
     return r;
 }
 
 static int hk_wait_setfb(void) {
     uint64_t t0 = sceKernelGetProcessTimeWide();
     int r = TAI_CONTINUE(int, g_hk_ref[HK_WAIT_SETFB]);
-    if (g_cfg.fps_cap == 30) {
-        r = TAI_CONTINUE(int, g_hk_ref[HK_WAIT_SETFB]);
+    uint64_t now = sceKernelGetProcessTimeWide();
+
+    if (g_cfg.fps_cap > 0 && g_cfg.fps_cap < 60 && g_last_vblank_us > 0 && now >= g_last_vblank_us) {
+        uint64_t target_us = 1000000ULL / (uint64_t)g_cfg.fps_cap;
+        uint64_t elapsed   = now - g_last_vblank_us;
+        if (elapsed + 4000ULL < target_us) {
+            if (g_cfg.fps_cap == 30) {
+                /* Wait one extra VBlank ONLY if frame finished ahead of 30fps budget */
+                r = TAI_CONTINUE(int, g_hk_ref[HK_WAIT_SETFB]);
+            } else {
+                sceKernelDelayThread((SceUInt)(target_us - elapsed));
+            }
+            now = sceKernelGetProcessTimeWide();
+        }
     }
-    g_vblank_sum += (sceKernelGetProcessTimeWide() - t0);
+    g_last_vblank_us = now;
+
+    lock_state();
+    g_vblank_sum += (now >= t0) ? (now - t0) : 0;
+    unlock_state();
     return r;
 }
 
@@ -376,6 +460,10 @@ int module_start(SceSize argc, const void *args) {
     (void)argc; (void)args;
     sceIoMkdir("ux0:data", 0777);
     sceIoMkdir("ux0:data/VitaLens", 0777);
+
+    if (sceKernelCreateLwMutex(&g_mtx, "vlens_suprx", 0, 0, NULL) >= 0) {
+        g_mtx_ready = 1;
+    }
 
     sceClibMemset(g_titleid, 0, sizeof(g_titleid));
     if (sceAppMgrAppParamGetString(0, 12, g_titleid, sizeof(g_titleid)) < 0 || !g_titleid[0]) {
@@ -394,16 +482,17 @@ int module_start(SceSize argc, const void *args) {
     load_ini_file(ini_path);
     sceClibSnprintf(g_log_path, sizeof(g_log_path), "ux0:data/VitaLens/%s_gxm.log", g_titleid);
 
-    int n = sceClibSnprintf(g_buf, sizeof(g_buf),
+    int pos = 0;
+    APPEND_FMT(g_buf, pos,
         "VLENS_SUPRX_INIT version=1.0.0 title=%s report_frames=%d disable_msaa=%d kill_force_load=%d fps_cap=%d\n",
         g_titleid, g_cfg.report_frames, g_cfg.disable_msaa, g_cfg.kill_force_load, g_cfg.fps_cap);
-    log_raw(g_buf, n, 1);
+    log_raw(g_buf, pos, 1);
 
     for (int i = 0; i < VLENS_MAX_HOOKS; ++i) g_hk_uid[i] = -1;
     add_hk(HK_RT_MEMSIZE, 0xb291c959, hk_rt_memsize);
     add_hk(HK_CREATE_RT,  0x207af96b, hk_create_rt);
+    add_hk(HK_DESTROY_RT, 0x0b94c50a, hk_destroy_rt);
     add_hk(HK_COLOR_SURF, 0xed0f6e25, hk_color_surf);
-    add_hk(HK_DEPTH_SURF, 0xca9d41d1, hk_depth_surf);
     add_hk(HK_CREATE_FP,  0x4ed2e49d, hk_create_fp);
     add_hk(HK_BEGIN_SCENE,0x8734ff4e, hk_begin_scene);
     add_hk(HK_END_SCENE,  0xfe300e2f, hk_end_scene);
@@ -422,6 +511,10 @@ int module_stop(SceSize argc, const void *args) {
             taiHookRelease(g_hk_uid[i], g_hk_ref[i]);
             g_hk_uid[i] = -1;
         }
+    }
+    if (g_mtx_ready) {
+        sceKernelDeleteLwMutex(&g_mtx);
+        g_mtx_ready = 0;
     }
     return SCE_KERNEL_STOP_SUCCESS;
 }

@@ -5,8 +5,8 @@
 #   set(VITALENS_PGO "OFF" CACHE STRING "OFF, GENERATE, or USE")
 #   include(VitaLensPGO)
 #   vitalens_enable_pgo(
-#       EXE_TARGET billyhatcher_vita
-#       TARGETS billy_vita_runtime billyhatcher_vita
+#       EXE_TARGET mygame_vita
+#       TARGETS mygame_runtime mygame_vita
 #       EXCLUDE_REGEX "(main_vita|vita_devmenu)\\.(c|cpp)$"
 #   )
 
@@ -54,14 +54,16 @@ function(vitalens_enable_pgo)
             -fprofile-update=atomic
         )
         target_compile_definitions(${PGO_EXE_TARGET} PRIVATE VITALENS_PGO_GENERATE=1)
-        set(_pgo_ld "${_VITALENS_PGO_CMAKE_DIR}/VitaProfileInfo.ld")
-        if(EXISTS "${_pgo_ld}")
-            target_link_options(${PGO_EXE_TARGET} PRIVATE "-Wl,-T,${_pgo_ld}")
-            set_property(TARGET ${PGO_EXE_TARGET} APPEND PROPERTY LINK_DEPENDS "${_pgo_ld}")
+        if(VITA)
+            set(_pgo_ld "${_VITALENS_PGO_CMAKE_DIR}/VitaProfileInfo.ld")
+            if(EXISTS "${_pgo_ld}")
+                target_link_options(${PGO_EXE_TARGET} PRIVATE "-Wl,-T,${_pgo_ld}")
+                set_property(TARGET ${PGO_EXE_TARGET} APPEND PROPERTY LINK_DEPENDS "${_pgo_ld}")
+            endif()
         endif()
         message(STATUS "[VitaLens PGO] GENERATE enabled -> profile dir: ${PGO_PROFILE_DIR}")
     elseif(PGO_MODE STREQUAL "USE")
-        file(GLOB _gcda_files "${PGO_PROFILE_DIR}/*.gcda")
+        file(GLOB_RECURSE _gcda_files "${PGO_PROFILE_DIR}/*.gcda")
         if(NOT _gcda_files)
             message(FATAL_ERROR
                 "[VitaLens PGO] No .gcda files found in ${PGO_PROFILE_DIR}. "
@@ -92,7 +94,7 @@ function(vitalens_enable_pgo)
                 get_target_property(_srcs ${_t} SOURCES)
                 foreach(_s IN LISTS _srcs)
                     if(_s MATCHES "${PGO_EXCLUDE_REGEX}")
-                        set_property(SOURCE "${_s}" APPEND PROPERTY COMPILE_OPTIONS -fno-profile-use)
+                        set_property(SOURCE "${_s}" TARGET_DIRECTORY ${_t} APPEND PROPERTY COMPILE_OPTIONS -fno-profile-use)
                     endif()
                 endforeach()
             endif()

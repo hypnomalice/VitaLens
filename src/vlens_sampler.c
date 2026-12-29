@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static void pc_table_record(uint32_t pc) {
+static void pc_table_record_locked(uint32_t pc) {
     if (pc == 0u) return;
     uint32_t mask = VLENS_MAX_PC_BUCKETS - 1u;
     uint32_t idx  = ((pc >> 2) * 2654435761u) & mask;
@@ -24,55 +24,68 @@ static void pc_table_record(uint32_t pc) {
 }
 
 static void sampler_thread_body(void) {
-    while (!g_vlens.sampler_stop) {
-        uint32_t period = g_vlens.sampler_period_us ? g_vlens.sampler_period_us : 10000u;
+    while (!__atomic_load_n(&g_vlens.sampler_stop, __ATOMIC_ACQUIRE)) {
+        uint32_t sample_period = 0u;
+        uint32_t sample_pc = 0u;
 
-        /* 1. Optional PC / active-zone sampling */
-        if (g_vlens.sampler_period_us > 0u) {
-            uint32_t sample_pc = 0u;
+        /* 1. Optional PC / active-zone sampling (synchronized with vlens_sampler_stop) */
+        vlens_mtx_lock(&g_vlens.cb_mtx);
+        sample_period = g_vlens.sampler_period_us;
+        if (sample_period > 0u) {
             VlensGuestPcFn fn = g_vlens.guest_pc_fn;
+            void *user        = g_vlens.guest_pc_user;
             if (fn) {
-                sample_pc = fn(g_vlens.guest_pc_user) & ~3u;
+                sample_pc = fn(user) & ~3u;
             } else {
-                int32_t z = g_vlens.active_zone_id;
+                int32_t z = __atomic_load_n(&g_vlens.active_zone_id, __ATOMIC_ACQUIRE);
                 if (z >= 0) sample_pc = 0xF0000000u | (uint32_t)z;
             }
-            if (sample_pc != 0u) {
-                vlens_mtx_lock(&g_vlens.mtx);
-                pc_table_record(sample_pc);
-                vlens_mtx_unlock(&g_vlens.mtx);
-            }
+        }
+        vlens_mtx_unlock(&g_vlens.cb_mtx);
+
+        if (sample_pc != 0u) {
+            vlens_mtx_lock(&g_vlens.mtx);
+            pc_table_record_locked(sample_pc);
+            vlens_mtx_unlock(&g_vlens.mtx);
         }
 
         /* 2. Optional hang watchdog */
-        if (g_vlens.desc.watchdog_timeout_ms > 0u && g_vlens.last_frame_end_us > 0u &&
-            !g_vlens.watchdog_fired) {
+        uint64_t last_end = __atomic_load_n(&g_vlens.last_frame_end_us, __ATOMIC_ACQUIRE);
+        if (g_vlens.desc.watchdog_timeout_ms > 0u && last_end > 0u &&
+            !__atomic_load_n(&g_vlens.watchdog_fired, __ATOMIC_ACQUIRE)) {
             uint64_t now = vlens_now_us();
-            uint64_t stalled_ms = (now > g_vlens.last_frame_end_us)
-                                ? ((now - g_vlens.last_frame_end_us) / 1000u)
-                                : 0u;
+            uint64_t stalled_ms = (now > last_end) ? ((now - last_end) / 1000u) : 0u;
             if (stalled_ms >= g_vlens.desc.watchdog_timeout_ms) {
-                g_vlens.watchdog_fired = true;
-                int32_t z = g_vlens.active_zone_id;
-                const char *zname = (z >= 0 && (uint32_t)z < g_vlens.zone_count)
-                                  ? g_vlens.zones[z].name : "none";
+                __atomic_store_n(&g_vlens.watchdog_fired, 1, __ATOMIC_RELEASE);
+                int32_t z = __atomic_load_n(&g_vlens.active_zone_id, __ATOMIC_ACQUIRE);
+                char zname[32];
+                snprintf(zname, sizeof(zname), "none");
+                vlens_mtx_lock(&g_vlens.mtx);
+                if (z >= 0 && (uint32_t)z < g_vlens.zone_count) {
+                    snprintf(zname, sizeof(zname), "%s", g_vlens.zones[z].name);
+                }
+                uint32_t pc_samples = g_vlens.pc_total_samples;
+                vlens_mtx_unlock(&g_vlens.mtx);
+
                 VlensMemSnapshot snap;
                 vlens_mem_sample(&snap);
+                uint64_t fr = __atomic_load_n(&g_vlens.total_frames, __ATOMIC_ACQUIRE);
                 char msg[320];
-                int n = snprintf(msg, sizeof(msg),
+                size_t n = vlens_append_fmt(msg, sizeof(msg), 0u,
                     "VLENS_WATCHDOG stalled_ms=%llu frame=%llu active_zone=%s "
                     "user_free_kib=%u cdram_free_kib=%u phy_free_kib=%u\n",
                     (unsigned long long)stalled_ms,
-                    (unsigned long long)g_vlens.total_frames, zname,
+                    (unsigned long long)fr, zname,
                     snap.user_free_kib, snap.cdram_free_kib, snap.phycont_free_kib);
-                if (n > 0) vlens_append_log(msg, (size_t)n);
-                if (g_vlens.pc_total_samples > 0u) {
+                if (n > 0u) vlens_append_log(msg, n);
+                if (pc_samples > 0u) {
                     vlens_sampler_dump("watchdog");
                 }
             }
         }
 
-        vlens_sleep_us(period);
+        uint32_t sleep_us = sample_period ? sample_period : 10000u;
+        vlens_sleep_us(sleep_us);
     }
 }
 
@@ -91,12 +104,13 @@ static void *sampler_host_trampoline(void *arg) {
 #endif
 
 static VlensResult ensure_helper_thread(void) {
-    if (g_vlens.sampler_running) return VLENS_OK;
-    g_vlens.sampler_stop = false;
+    if (__atomic_load_n(&g_vlens.sampler_running, __ATOMIC_ACQUIRE)) return VLENS_OK;
+    __atomic_store_n(&g_vlens.sampler_stop, 0, __ATOMIC_RELEASE);
 #if defined(__vita__) && !defined(VITALENS_HOST_ONLY)
-    /* Pin profiler/watchdog thread to Core 2 (0x40000) to avoid disturbing Core 0 */
+    /* Pin profiler/watchdog thread to Core 2 at normal priority so audio/streaming aren't starved */
     g_vlens.sampler_tid = sceKernelCreateThread("vlens_sampler", sampler_vita_trampoline,
-                                                0x48, 0x10000, 0, 0x40000, NULL);
+                                                0x10000100, 0x10000, 0,
+                                                SCE_KERNEL_CPU_MASK_USER_2, NULL);
     if (g_vlens.sampler_tid < 0) return VLENS_ERR_SYS;
     if (sceKernelStartThread(g_vlens.sampler_tid, 0, NULL) < 0) {
         sceKernelDeleteThread(g_vlens.sampler_tid);
@@ -108,7 +122,7 @@ static VlensResult ensure_helper_thread(void) {
         return VLENS_ERR_SYS;
     }
 #endif
-    g_vlens.sampler_running = true;
+    __atomic_store_n(&g_vlens.sampler_running, 1, __ATOMIC_RELEASE);
     return VLENS_OK;
 }
 
@@ -119,8 +133,8 @@ void vlens_watchdog_start_if_needed(void) {
 }
 
 void vlens_watchdog_stop_all(void) {
-    if (!g_vlens.sampler_running) return;
-    g_vlens.sampler_stop = true;
+    if (!__atomic_load_n(&g_vlens.sampler_running, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&g_vlens.sampler_stop, 1, __ATOMIC_RELEASE);
 #if defined(__vita__) && !defined(VITALENS_HOST_ONLY)
     if (g_vlens.sampler_tid >= 0) {
         sceKernelWaitThreadEnd(g_vlens.sampler_tid, NULL, NULL);
@@ -130,30 +144,35 @@ void vlens_watchdog_stop_all(void) {
 #else
     pthread_join(g_vlens.sampler_tid, NULL);
 #endif
-    g_vlens.sampler_running = false;
+    __atomic_store_n(&g_vlens.sampler_running, 0, __ATOMIC_RELEASE);
 }
 
 VlensResult vlens_sampler_start(uint32_t period_us, VlensGuestPcFn guest_pc_fn, void *user) {
-    if (!g_vlens.initialized) return VLENS_ERR_NOT_INIT;
-    if (period_us < 100u) period_us = 250u;
-    vlens_mtx_lock(&g_vlens.mtx);
+    if (!vlens_is_initialized()) return VLENS_ERR_NOT_INIT;
+    if (period_us < 100u) period_us = 100u;
+    vlens_mtx_lock(&g_vlens.cb_mtx);
     g_vlens.guest_pc_fn       = guest_pc_fn;
     g_vlens.guest_pc_user     = user;
     g_vlens.sampler_period_us = period_us;
-    vlens_mtx_unlock(&g_vlens.mtx);
+    vlens_mtx_unlock(&g_vlens.cb_mtx);
     return ensure_helper_thread();
 }
 
 void vlens_sampler_stop(void) {
-    if (!g_vlens.initialized) return;
+    if (!vlens_is_initialized()) return;
+    /* Acquire cb_mtx so any in-flight guest_pc_fn(user) finishes before returning (prevents UAF) */
+    vlens_mtx_lock(&g_vlens.cb_mtx);
     g_vlens.sampler_period_us = 0u;
+    g_vlens.guest_pc_fn       = NULL;
+    g_vlens.guest_pc_user     = NULL;
+    vlens_mtx_unlock(&g_vlens.cb_mtx);
     if (g_vlens.desc.watchdog_timeout_ms == 0u) {
         vlens_watchdog_stop_all();
     }
 }
 
 void vlens_sampler_reset(void) {
-    if (!g_vlens.initialized) return;
+    if (!vlens_is_initialized()) return;
     vlens_mtx_lock(&g_vlens.mtx);
     memset(g_vlens.pc_table, 0, sizeof(g_vlens.pc_table));
     g_vlens.pc_total_samples = 0u;
@@ -161,7 +180,7 @@ void vlens_sampler_reset(void) {
 }
 
 uint32_t vlens_sampler_get_top(VlensPcHit *out_hits, uint32_t max_hits, uint32_t *out_total_samples) {
-    if (!g_vlens.initialized) return 0u;
+    if (!vlens_is_initialized()) return 0u;
     vlens_mtx_lock(&g_vlens.mtx);
     if (out_total_samples) *out_total_samples = g_vlens.pc_total_samples;
     if (!out_hits || max_hits == 0u) {
@@ -193,32 +212,38 @@ uint32_t vlens_sampler_get_top(VlensPcHit *out_hits, uint32_t max_hits, uint32_t
 }
 
 VlensResult vlens_sampler_dump(const char *tag) {
-    if (!g_vlens.initialized) return VLENS_ERR_NOT_INIT;
+    if (!vlens_is_initialized()) return VLENS_ERR_NOT_INIT;
     VlensPcHit top[24];
     uint32_t total = 0u;
     uint32_t n = vlens_sampler_get_top(top, 24u, &total);
     if (total == 0u) return VLENS_OK;
 
     char buf[2048];
-    int pos = 0;
-    pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos,
+    size_t pos = 0u;
+    pos = vlens_append_fmt(buf, sizeof(buf), pos,
         "VLENS_PC_BEGIN tag=%s total=%u buckets=%u\n",
         tag ? tag : "sample", total, n);
-    for (uint32_t i = 0; i < n && pos < (int)sizeof(buf) - 96; ++i) {
+    for (uint32_t i = 0; i < n && pos < sizeof(buf) - 96u; ++i) {
         float pct = 100.0f * (float)top[i].hits / (float)total;
         if ((top[i].pc & 0xF0000000u) == 0xF0000000u) {
             uint32_t zid = top[i].pc & 0x0FFFFFFFu;
-            const char *zn = (zid < g_vlens.zone_count) ? g_vlens.zones[zid].name : "zone";
-            pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos,
+            char zname[32];
+            snprintf(zname, sizeof(zname), "zone");
+            vlens_mtx_lock(&g_vlens.mtx);
+            if (zid < g_vlens.zone_count) {
+                snprintf(zname, sizeof(zname), "%s", g_vlens.zones[zid].name);
+            }
+            vlens_mtx_unlock(&g_vlens.mtx);
+            pos = vlens_append_fmt(buf, sizeof(buf), pos,
                 "VLENS_PC rank=%u pc=0x%08X hits=%u pct=%.2f zone=%s\n",
-                i + 1u, top[i].pc, top[i].hits, pct, zn);
+                i + 1u, top[i].pc, top[i].hits, pct, zname);
         } else {
-            pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos,
+            pos = vlens_append_fmt(buf, sizeof(buf), pos,
                 "VLENS_PC rank=%u pc=0x%08X hits=%u pct=%.2f\n",
                 i + 1u, top[i].pc, top[i].hits, pct);
         }
     }
-    pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "VLENS_PC_END\n");
-    if (pos > 0) vlens_append_log(buf, (size_t)pos);
+    pos = vlens_append_fmt(buf, sizeof(buf), pos, "VLENS_PC_END\n");
+    if (pos > 0u) vlens_append_log(buf, pos);
     return VLENS_OK;
 }

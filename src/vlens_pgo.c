@@ -18,10 +18,16 @@ extern void __gcov_filename_to_gcfn(const char *,
 extern const struct gcov_info *const __gcov_info_start[] __attribute__((weak));
 extern const struct gcov_info *const __gcov_info_end[]   __attribute__((weak));
 
+typedef struct VlensPgoAllocNode {
+    struct VlensPgoAllocNode *next;
+    void                     *ptr;
+} VlensPgoAllocNode;
+
 typedef struct VlensPgoStream {
-    FILE    *file;
-    unsigned bytes;
-    int      failed;
+    FILE              *file;
+    unsigned           bytes;
+    int                failed;
+    VlensPgoAllocNode *allocs;
 } VlensPgoStream;
 
 static void pgo_write(const void *data, unsigned bytes, void *ctx) {
@@ -38,12 +44,36 @@ static void pgo_filename(const char *name, void *ctx) {
 }
 
 static void *pgo_alloc(unsigned bytes, void *ctx) {
-    (void)ctx;
-    return malloc(bytes);
+    VlensPgoStream *s = (VlensPgoStream *)ctx;
+    void *p = malloc(bytes);
+    if (!p) {
+        if (s) s->failed = 1;
+        return NULL;
+    }
+    if (s) {
+        VlensPgoAllocNode *node = (VlensPgoAllocNode *)malloc(sizeof(VlensPgoAllocNode));
+        if (node) {
+            node->ptr  = p;
+            node->next = s->allocs;
+            s->allocs  = node;
+        }
+    }
+    return p;
+}
+
+static void pgo_free_allocs(VlensPgoStream *s) {
+    VlensPgoAllocNode *cur = s->allocs;
+    while (cur) {
+        VlensPgoAllocNode *next = cur->next;
+        free(cur->ptr);
+        free(cur);
+        cur = next;
+    }
+    s->allocs = NULL;
 }
 
 VlensResult vlens_pgo_checkpoint(uint32_t stage) {
-    if (!g_vlens.initialized) return VLENS_ERR_NOT_INIT;
+    if (!vlens_is_initialized()) return VLENS_ERR_NOT_INIT;
     const void *p_start = (const void *)__gcov_info_start;
     const void *p_end   = (const void *)__gcov_info_end;
     if (!__gcov_info_to_gcda || !__gcov_filename_to_gcfn ||
@@ -57,27 +87,35 @@ VlensResult vlens_pgo_checkpoint(uint32_t stage) {
     snprintf(final_path, sizeof(final_path), "%s/%03u.gcov", pgo_dir, stage);
     snprintf(part_path,  sizeof(part_path),  "%s/%03u.partial", pgo_dir, stage);
 
-    VlensPgoStream s = { .file = fopen(part_path, "wb"), .bytes = 0u, .failed = 0 };
+    VlensPgoStream s = { .file = fopen(part_path, "wb"), .bytes = 0u, .failed = 0, .allocs = NULL };
     unsigned objects = 0u;
     if (s.file) {
-        static char io_buf[32 * 1024];
-        setvbuf(s.file, io_buf, _IOFBF, sizeof(io_buf));
+        char *io_buf = (char *)malloc(32u * 1024u);
+        if (io_buf) {
+            setvbuf(s.file, io_buf, _IOFBF, 32u * 1024u);
+        }
         for (const struct gcov_info *const *info = __gcov_info_start;
              info != __gcov_info_end && !s.failed; ++info) {
             __gcov_info_to_gcda(*info, pgo_filename, pgo_write, pgo_alloc, &s);
             ++objects;
         }
         if (fclose(s.file) != 0 || s.bytes == 0u) s.failed = 1;
-        if (!s.failed && rename(part_path, final_path) != 0) s.failed = 1;
+        free(io_buf);
+        pgo_free_allocs(&s);
+        if (!s.failed) {
+            /* FAT/exFAT on Vita ux0: does not atomically overwrite existing destination in rename() */
+            remove(final_path);
+            if (rename(part_path, final_path) != 0) s.failed = 1;
+        }
     } else {
         s.failed = 1;
     }
     if (s.failed) remove(part_path);
 
     char msg[256];
-    int n = snprintf(msg, sizeof(msg),
+    size_t n = vlens_append_fmt(msg, sizeof(msg), 0u,
         "VLENS_PGO stage=%u objects=%u bytes=%u status=%s path=%s\n",
         stage, objects, s.bytes, s.failed ? "failed" : "ready", final_path);
-    if (n > 0) vlens_append_log(msg, (size_t)n);
+    if (n > 0u) vlens_append_log(msg, n);
     return s.failed ? VLENS_ERR_IO : VLENS_OK;
 }
